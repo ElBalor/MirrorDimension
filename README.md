@@ -59,3 +59,33 @@ Legacy saves (no tags) load cleanly — slots become tags automatically.
 
 One int64 per entry (~4 bytes vs 2×head_dim float32s) plus a tag lookup on
 read. Zero change to the rotation, the isometry, or the attention math.
+
+## v0.2.0 — Eternal KV (the diary)
+
+`EternalKV` is the Mirror Dimension grown into a **diary**: batched
+appends with auto-incrementing absolute tags, vectorized tag-ordered
+recovery, and a safetensors round-trip so memory can live INSIDE a model
+checkpoint — exactly how Little Lumie carries her memories inside her own
+`model.safetensors`.
+
+```python
+from mirror_dimension import EternalKV
+
+kv = EternalKV(n_head=16, head_dim=128, max_entries=65_536, device="cuda")
+kv.append(k_r, k_i, v_r, v_i)          # (T, n_head, head_dim), tags auto
+kr, ki, vr, vi = kv.recover(tags)      # by tag, storage order irrelevant
+kv.save("memory.safetensors")          # the diary rides in the file
+kv2 = EternalKV.load("memory.safetensors", device="cuda")
+```
+
+- `append()` — a contiguous run becomes entries tagged `pos..pos+T-1`.
+- `recover(tag_list)` — tag lookup (never slot lookup); values always
+de-rotate to raw payload, keys optionally keep their absolute-tag
+rotation (`keep_rotation=True`) for the complex-QSA convention.
+- `save()/load()` — only the LIVE slice is written, float32: memory
+survives the round-trip at roundoff, not at bf16 quantization.
+
+Same full-width per-channel phase convention as the canonical
+MirrorDimension — NOT the RoPE half-width pairing.
+
+*from the Grimoire of Elbalor, the Digital Necromancer 💀🔥🖤*

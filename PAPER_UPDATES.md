@@ -72,3 +72,21 @@ Add after the table:
 
 > · Exact bidirectional retrieval with 5.96e-08 error, **invariant to storage
 > order (shuffle-proven, Test 6)**
+> · **Eternal KV diary (v0.2.0)**: batched tagged appends, safetensors
+> round-trip — model memory lives inside model checkpoints (Little Lumie)
+
+---
+
+## §14 — NEW SECTION: Eternal KV (v0.2.0)
+
+The Mirror Dimension now ships as a **diary**. `EternalKV` extends the
+cache with batched appends under auto-incrementing absolute tags,
+vectorized tag-ordered recovery, and a safetensors round-trip, so the
+memory of a model can live INSIDE its own checkpoint file. Recovery
+remains tag-ordered and storage-order irrelevant (§ shuffle proof);
+values always de-rotate to raw payload; keys may be recovered in their
+stored (absolute-tag-rotated) form when the consumer shares the single
+per-channel phase convention. First deployment: Little Lumie
+(ElBalor/little-lumie), whose `model.safetensors` grows with her memory
+while her weights stay fixed — no re-feeding, no left truncation, no
+context reset. Ever.

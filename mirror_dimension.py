@@ -102,6 +102,136 @@ class MirrorDimension:
         return obj
 
 
+# =====================================================================
+# Eternal KV — the diary
+# =====================================================================
+class EternalKV:
+    """The Mirror Dimension grown into a diary: batched appends with
+    auto-incrementing absolute tags, vectorized tag-ordered recovery,
+    and a safetensors round-trip so the memory can live INSIDE a model
+    checkpoint (as in Little Lumie's model.safetensors).
+
+    The phase convention is the canonical MirrorDimension one: full-width
+    per-channel rotation (one frequency per head_dim channel), NOT the
+    RoPE half-width pairing.
+
+    By Eric Yaka (Elbalor, The Digital Necromancer).
+    """
+
+    def __init__(self, n_head, head_dim, max_entries, device="cpu",
+                 dtype=torch.float32):
+        self.n_head = n_head
+        self.head_dim = head_dim
+        self.max_entries = max_entries
+        self.device = device
+        self.dtype = dtype
+        self.k_r = torch.zeros(max_entries, n_head, head_dim, device=device, dtype=dtype)
+        self.k_i = torch.zeros(max_entries, n_head, head_dim, device=device, dtype=dtype)
+        self.v_r = torch.zeros(max_entries, n_head, head_dim, device=device, dtype=dtype)
+        self.v_i = torch.zeros(max_entries, n_head, head_dim, device=device, dtype=dtype)
+        # -1 = empty slot; the tag is the entry's own address.
+        self.tags = torch.full((max_entries,), -1, dtype=torch.long, device=device)
+        self.pos = 0
+        # full-width phase frequencies (one per head_dim channel), as in
+        # the canonical MirrorDimension - NOT the RoPE half-width pairing
+        self.freqs = 1.0 / (10000.0 ** (
+            torch.arange(head_dim, dtype=dtype, device=device) / head_dim))
+
+    def _rotation(self, position):
+        # position: (T,) -> cos/sin: (T, 1, head_dim) for broadcasting
+        # over the (T, n_head, head_dim) payload.
+        phi = position.to(self.dtype).unsqueeze(-1).unsqueeze(-1) * self.freqs
+        return torch.cos(phi), torch.sin(phi)
+
+    @torch.no_grad()
+    def append(self, k_r, k_i, v_r, v_i):
+        """Append a contiguous run; tags continue from next_tag.
+        k_*, v_*: (T, n_head, head_dim)."""
+        T = k_r.shape[0]
+        if self.pos + T > self.max_entries:
+            raise MemoryError(
+                f"Eternal KV full: {self.pos}+{T} > {self.max_entries}. "
+                "Raise max_entries or start a new volume.")
+        tags = torch.arange(self.pos, self.pos + T, device=self.device)
+        c, s = self._rotation(tags)
+        kr, ki = k_r.to(self.device, self.dtype), k_i.to(self.device, self.dtype)
+        vr, vi = v_r.to(self.device, self.dtype), v_i.to(self.device, self.dtype)
+        self.k_r[self.pos:self.pos + T] = kr * c - ki * s
+        self.k_i[self.pos:self.pos + T] = kr * s + ki * c
+        self.v_r[self.pos:self.pos + T] = vr * c - vi * s
+        self.v_i[self.pos:self.pos + T] = vr * s + vi * c
+        self.tags[self.pos:self.pos + T] = tags
+        self.pos += T
+        return tags[-1].item() if T else None
+
+    @torch.no_grad()
+    def recover(self, tag_list, keep_rotation=False):
+        """Recover entries by TAG lookup (storage order is irrelevant).
+        Values always de-rotate to raw payload. Keys also de-rotate,
+        unless keep_rotation=True: they come back as stored - rotated by
+        their own absolute tags - which is the form the complex QSA zone
+        needs so Hermitian scores depend only on tag distance."""
+        live = self.tags[:self.pos]
+        idx = (live.unsqueeze(0) == tag_list.to(self.device).unsqueeze(1)).nonzero(as_tuple=True)[1]
+        if idx.numel() == 0:
+            raise KeyError("no requested tags present in the Eternal KV")
+        idx = idx[torch.argsort(live[idx])]
+        t = live[idx]
+        c, s = self._rotation(t)
+        if keep_rotation:
+            kr, ki = self.k_r[idx], self.k_i[idx]     # stored form (rotated)
+        else:
+            kr = self.k_r[idx] * c + self.k_i[idx] * s
+            ki = -self.k_r[idx] * s + self.k_i[idx] * c
+        vr = self.v_r[idx] * c + self.v_i[idx] * s
+        vi = -self.v_r[idx] * s + self.v_i[idx] * c
+        return kr, ki, vr, vi
+
+    def size(self):
+        return self.pos
+
+    def state_dict(self):
+        return {
+            "mirror_keys_r": self.k_r[:self.pos].cpu(),
+            "mirror_keys_i": self.k_i[:self.pos].cpu(),
+            "mirror_values_r": self.v_r[:self.pos].cpu(),
+            "mirror_values_i": self.v_i[:self.pos].cpu(),
+            "mirror_tags": self.tags[:self.pos].cpu(),
+            "mirror_next_tag": torch.tensor(self.pos),
+            "mirror_n_head": torch.tensor(self.n_head),
+            "mirror_head_dim": torch.tensor(self.head_dim),
+        }
+
+    @classmethod
+    def from_state(cls, sd, device="cpu", dtype=torch.float32,
+                   max_entries=None):
+        obj = cls(int(sd["mirror_n_head"]), int(sd["mirror_head_dim"]),
+                  max_entries or int(sd["mirror_next_tag"]),
+                  device=device, dtype=dtype)
+        obj.pos = int(sd["mirror_next_tag"])
+        obj.k_r[:obj.pos] = sd["mirror_keys_r"].to(device, dtype)
+        obj.k_i[:obj.pos] = sd["mirror_keys_i"].to(device, dtype)
+        obj.v_r[:obj.pos] = sd["mirror_values_r"].to(device, dtype)
+        obj.v_i[:obj.pos] = sd["mirror_values_i"].to(device, dtype)
+        obj.tags[:obj.pos] = sd["mirror_tags"].to(device)
+        return obj
+
+    def save(self, path):
+        """Save ONLY the live slice, keys stay float32: memory survives
+        the round-trip at roundoff, not at bf16 quantization."""
+        from safetensors.torch import save_file
+        save_file({k: v.contiguous() for k, v in self.state_dict().items()},
+                  path)
+        return path
+
+    @classmethod
+    def load(cls, path, device="cpu", dtype=torch.float32,
+             max_entries=None):
+        from safetensors.torch import load_file
+        return cls.from_state(load_file(path), device=device, dtype=dtype,
+                              max_entries=max_entries)
+
+
 def l2_norm(a, b):
     """L2 norm of a complex tensor stored as (real, imag)."""
     return torch.sqrt((a**2 + b**2).sum()).item()
