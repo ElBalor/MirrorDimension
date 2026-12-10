@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mirror-dimension"
-version = "0.2.0"
+version = "0.3.3"
 authors = [
   { name = "Heylel Yaka (Eric Yaka)" },
 ]
@@ -30,9 +30,16 @@ dependencies = [
   "torch>=2.0.0",
 ]
 
+[project.optional-dependencies]
+# EternalMemory.save/load and EternalKV.save/load use safetensors.
+safetensors = ["safetensors>=0.4.0"]
+
 [project.urls]
 "Homepage" = "https://github.com/ElBalor/MirrorDimension"
 "Bug Tracker" = "https://github.com/ElBalor/MirrorDimension/issues"
 
 [tool.setuptools]
-py-modules = ["mirror_dimension"]
+packages = ["mirror_dimension"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

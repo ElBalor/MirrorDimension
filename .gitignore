@@ -4,3 +4,8 @@ build/
 dist/
 *.egg-info/
 .pytest_cache/
+
+# LaTeX build artifacts
+*.aux
+*.log
+*.out
