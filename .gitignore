@@ -9,3 +9,5 @@ dist/
 *.aux
 *.log
 *.out
+main.pdf
+main.tex
